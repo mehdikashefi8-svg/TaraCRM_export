@@ -1,0 +1,31 @@
+name: Inspect workbook structure
+on:
+  push:
+    paths:
+      - ".github/workflows/inspect-workbook.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install openpyxl
+      - name: Inspect workbook
+        run: |
+          python - <<'PY'
+          import openpyxl, glob
+          paths = glob.glob("*.xlsx")
+          print("XLSX_FILES", paths)
+          for p in paths:
+              w = openpyxl.load_workbook(p, read_only=True, data_only=True)
+              print("\\nFILE", p, "SHEETS", w.sheetnames)
+              for s in w:
+                  print("\\nSHEET", s.title, "DIM", s.max_row, s.max_column)
+                  for row in s.iter_rows(min_row=1, max_row=min(8,s.max_row), values_only=True):
+                      print(repr(row[:min(15,s.max_column)]))
+          PY
