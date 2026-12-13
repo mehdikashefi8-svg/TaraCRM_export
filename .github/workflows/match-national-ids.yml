@@ -1,0 +1,116 @@
+name: Match national IDs safely
+on:
+  push:
+    paths:
+      - ".github/workflows/match-national-ids.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install openpyxl rapidfuzz
+      - name: Match names and create corrected workbook
+        run: |
+          cat > match.py <<'PY'
+          import re, glob, json, unicodedata
+          from collections import defaultdict
+          from openpyxl import load_workbook
+          from rapidfuzz import process, fuzz
+
+          def norm(v):
+              if v is None: return ""
+              s = str(v).translate(str.maketrans({"ي":"ی","ى":"ی","ك":"ک","ۀ":"ه","ة":"ه","ؤ":"و","أ":"ا","إ":"ا"}))
+              s = unicodedata.normalize("NFKC", s)
+              s = re.sub(r"[0-9۰-۹٠-٩]", " ", s)
+              s = re.sub(r"[^\w\s]", " ", s, flags=re.UNICODE)
+              return " ".join(s.split()).casefold()
+
+          def digits(v):
+              if v is None: return ""
+              s = str(v).strip()
+              s = s.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩","01234567890123456789"))
+              s = re.sub(r"[^0-9]", "", s)
+              if not s or len(s)>10: return ""
+              return s.zfill(10)
+
+          p = glob.glob("*.xlsx")[0]
+          wb = load_workbook(p)
+          main = wb["TaraCRM_export - Copy"]
+          ref = wb["چک برگشتی"]
+          index = defaultdict(set)
+          for row in ref.iter_rows(min_row=2, values_only=True):
+              name = norm(row[1] if len(row)>1 else None)
+              nid = digits(row[2] if len(row)>2 else None)
+              if name and nid: index[name].add(nid)
+
+          unique_names = list(index.keys())
+          exact = fuzzy = ambiguous = unmatched = kept = 0
+          details = []
+          for r in range(2, main.max_row+1):
+              name_raw = main.cell(r,2).value
+              name = norm(name_raw)
+              current = digits(main.cell(r,3).value)
+              if not name:
+                  continue
+              if current:
+                  kept += 1
+                  details.append([r, name_raw, current, "کد ملی موجود؛ بدون تغییر", ""])
+                  continue
+              candidates = index.get(name, set())
+              if len(candidates)==1:
+                  nid = next(iter(candidates))
+                  main.cell(r,3).value = nid
+                  main.cell(r,3).number_format = "@"
+                  exact += 1
+                  details.append([r,name_raw,nid,"تطبیق دقیق پس از پاک‌سازی",""])
+                  continue
+              if len(candidates)>1:
+                  ambiguous += 1
+                  details.append([r,name_raw,"","نام یکسان با چند کد ملی", " | ".join(sorted(candidates))])
+                  continue
+              matches = process.extract(name, unique_names, scorer=fuzz.ratio, limit=3)
+              if matches and matches[0][1] >= 94 and (len(matches)==1 or matches[0][1]-matches[1][1] >= 5):
+                  best = matches[0][0]
+                  ids = index[best]
+                  if len(ids)==1:
+                      nid = next(iter(ids))
+                      main.cell(r,3).value = nid
+                      main.cell(r,3).number_format = "@"
+                      fuzzy += 1
+                      details.append([r,name_raw,nid,"تطبیق هوشمند ("+str(round(matches[0][1],1))+"٪)",best])
+                      continue
+                  ambiguous += 1
+                  details.append([r,name_raw,"","نام مشابه؛ چند کد ملی", " | ".join(sorted(ids))])
+              else:
+                  unmatched += 1
+                  desc = (matches[0][0]+" ("+str(round(matches[0][1],1))+"٪)") if matches else ""
+                  details.append([r,name_raw,"","بدون تطبیق مطمئن",desc])
+
+          if "گزارش تطبیق" in wb.sheetnames:
+              del wb["گزارش تطبیق"]
+          ws = wb.create_sheet("گزارش تطبیق")
+          ws.append(["ردیف شیت اصلی","نام","کد ملی پیشنهادی/ثبت‌شده","نتیجه","توضیحات"])
+          for d in details: ws.append(d)
+          ws.freeze_panes = "A2"
+          ws.auto_filter.ref = ws.dimensions
+          for col, width in {"A":16,"B":32,"C":22,"D":32,"E":42}.items(): ws.column_dimensions[col].width=width
+          out = "TaraCRM_export_اصلاح_کدملی.xlsx"
+          wb.save(out)
+          with open("matching_summary.json","w",encoding="utf-8") as f:
+              json.dump({"exact":exact,"fuzzy":fuzzy,"ambiguous":ambiguous,"unmatched":unmatched,"kept_existing":kept,"main_rows":main.max_row-1},f,ensure_ascii=False,indent=2)
+          print("SUMMARY",json.dumps({"exact":exact,"fuzzy":fuzzy,"ambiguous":ambiguous,"unmatched":unmatched,"kept_existing":kept,"main_rows":main.max_row-1},ensure_ascii=False))
+          PY
+          python match.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corrected-workbook
+          path: |
+            TaraCRM_export_اصلاح_کدملی.xlsx
+            matching_summary.json
+          retention-days: 7
